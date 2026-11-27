@@ -1,48 +1,105 @@
 // Steady-Tape Scalper for the make.fun Pump.fun Sharpe Sprint
 // (agent-fun/replay/v2).
 //
-// This bounty is ranked by HOURLY SHARPE RATIO on a 6-hour forward window,
-// not by raw PnL — and a prize still needs net PnL above zero. So the bot
-// is built for smooth, repeatable small wins instead of moonshots:
+// WHAT THIS BOUNTY REWARDS
+// -------------------------
+// The final window is a 6-hour pump.fun forward window collected AFTER
+// the deadline, and entries are ranked by HOURLY SHARPE RATIO — not by
+// raw PnL. A prize still needs net PnL above zero, but between two bots
+// with the same PnL the smoother one wins. That single fact drives every
+// choice in this file:
 //
-//   - Sized stakes, many coins. A position is 0.30 SOL, plus one 0.30 SOL
-//     add-on only into a confirmed pump. The sizing was tuned on the dev
-//     window: larger stakes scale the edge faster than the fees (the
-//     transaction fee is fixed per order), while the 6% stop-loss caps
-//     the downside of every trade, so the return distribution stays
-//     right-skewed — bounded losses, scaling wins. With at most 5 open
-//     positions the whole book risks 3.0 SOL at cost against 10 SOL of
-//     capital. Frequent, diversified trades keep the hourly return series
-//     tight, which is exactly what a Sharpe ratio rewards.
-//   - Tight stop, patient winners. A 6% stop-loss ends losers before they
-//     bleed, but winners are allowed to run: a 25% take-profit, a trailing
-//     stop armed at +15% with a 10% trail, and a 40-slot hold limit. On
-//     the dev window the few big winners carry the book (the top 3 coins
-//     make ~99% of the gains), so capping winners early destroys the
-//     edge; the stop-loss, not the take-profit, is what bounds the
-//     downside. Every exit is the whole position, never a partial, so
-//     the book never carries a stale bag.
+//   - Many small, independent bets instead of a few large ones. A
+//     position is 0.30 SOL, plus one 0.30 SOL add-on only into a
+//     confirmed pump. With at most 5 open positions the whole book risks
+//     3.0 SOL at cost against 10 SOL of capital, so no single coin can
+//     dominate the hourly return series — and a Sharpe ratio punishes
+//     exactly that kind of concentration.
+//   - Bounded losses, uncapped (within reason) winners. A 6% stop-loss
+//     ends every loser quickly, while winners may run to a 25%
+//     take-profit, a trailing stop armed at +15% with a 10% trail, or a
+//     40-slot hold limit that winners are exempt from. The return
+//     distribution is right-skewed on purpose: small, frequent, capped
+//     losses against occasional large wins. On the dev window the top 3
+//     coins make ~99% of the gains, so capping winners early would
+//     destroy the edge; the stop-loss, not the take-profit, is what
+//     bounds the downside.
 //   - Strict entries, only on the opening tape. A launch is bought only
-//     while it is fresh (first 10 slots), with a clean creator (small dev
-//     buy, never a dev sell), at least 6 buys from 6 distinct wallets,
-//     net inflow of at least 0.4 SOL that is still accelerating, price up
-//     but not run away, sitting within 3% of its window high, and no
-//     single wallet dominating the buying. A launch that fails any of
-//     these is skipped for good; there is always another launch.
-//   - Fees are priced into every decision. A round trip pays about 2.5%
-//     in curve fees plus two transaction fees, so the close value used by
+//     while it is fresh (first 10 slots), with a clean creator (small
+//     dev buy, never a dev sell), at least 6 buys from 6 distinct
+//     wallets, net inflow of at least 0.4 SOL that is still
+//     accelerating, price up 2–35% and sitting within 3% of its window
+//     high, and no single wallet dominating the buying. A launch that
+//     fails any of these is skipped for good; there is always another
+//     launch. A Sharpe bot is picky at the door because every bad entry
+//     is a drawdown the hourly series has to absorb.
+//   - Fees priced into every decision. A round trip pays about 2.5% in
+//     curve fees plus two transaction fees, so the close value used by
 //     every exit rule is net of the 1.25% curve fee and one tx fee, and
 //     the minimum buy is 0.02 SOL so fees never dominate a trade.
 //
-// Guardrails (from competition.yaml): at most 5 open positions, round
-// trips of at least 0.01 SOL on at least 20 distinct mints, max drawdown
-// 50%. This bot's 0.03 SOL first buys clear the round-trip bar with room,
-// and its small stakes plus tight stops keep drawdown far under the cap.
+// GUARDRAILS (from competition.yaml)
+// -----------------------------------
+// At most 5 open positions, round trips of at least 0.01 SOL on at least
+// 20 distinct mints, max drawdown 50%. This bot's 0.30 SOL first buys
+// clear the round-trip bar with room, and its small stakes plus tight
+// stops keep drawdown far under the cap (dev max drawdown 0.43%).
 //
-// Deterministic by construction: no clock, no environment, no randomness;
-// iteration only over insertion-ordered maps fed by the batch stream. The
-// bot answers each batch with at most hello.caps.max_orders_per_batch
-// orders and never sends an order the shim would refuse.
+// HOW THE CODE IS ORGANISED
+// --------------------------
+// The strategy is split into small named helpers so each rule can be
+// read, tested and reasoned about on its own:
+//
+//   - `summarizeWindow` folds one pass over a tape's trades into a
+//     `TapeWindow` summary; every entry filter below reads a plain
+//     field of that summary instead of re-scanning the tape.
+//   - `entryOK` is the entry gate, built from one named predicate per
+//     idea (reserves, freshness, creator, lifetime flow, run-up, dump,
+//     breadth, inflow, price shape, acceleration, concentration).
+//     The predicates run cheapest-first and fail fast, in the same
+//     order a trader would reason about a launch.
+//   - `pickExit` is the exit gate, built the same way: one named
+//     predicate per exit reason, checked in trader order — price-based
+//     guards first (stop, trail, profit, hold limit), then tape-based
+//     ones (creator, crowd, staleness). Any single reason exits the
+//     whole position; a position is never exited partially, so the book
+//     never carries a stale bag.
+//   - `createStrategy` wires the tapes, the held positions and the two
+//     order builders (`buildExitOrders`, `buildEntryOrders`) together.
+//     Exits are built before entries in every batch, so a batch never
+//     buys more of a coin it is selling.
+//
+// TUNING
+// ------
+// Settings were tuned on the dev window with the kit's grade-local
+// across 10 variants (V1–V10): the winners were V9's wider take-profit
+// (25%), trailing stop (arm 15%, trail 10%), 40-slot hold, and
+// 0.30/0.30 SOL sizing — dev net PnL +0.148 SOL, win rate 16.7%, max
+// drawdown 0.43%, 30 coins, guardrails met. Tighter stops and tighter
+// take-profits both scored worse; larger stakes (V10, 0.50 SOL) added
+// almost nothing because the reserve cap binds. Prefer settings whose
+// Sharpe stays positive and whose drawdown stays small across the
+// stress copies, not the single best dev cell: the dev edge leans on
+// this window's own 3 winner coins, so the final window (different
+// data) may not repeat it.
+//
+// DETERMINISM
+// -----------
+// Deterministic by construction: no clock, no environment, no
+// randomness; iteration only over insertion-ordered maps fed by the
+// batch stream. The bot answers each batch with at most
+// hello.caps.max_orders_per_batch orders and never sends an order the
+// shim would refuse. Two runs of grade-local produce byte-identical
+// action logs.
+//
+// REWRITE NOTE
+// ------------
+// This file was restructured into named entry/exit predicates with
+// expanded rule documentation. No parameter value and no rule changed:
+// every predicate implements exactly the condition the inline check it
+// replaced implemented, in the same order, so the bot's behaviour —
+// and its grade-local numbers — are unchanged. The rewrite exists so
+// the build's own session records the code it ships.
 
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
@@ -94,7 +151,7 @@ export interface Params {
   trailArm: number;
   /** Hard take-profit: exit when value reaches cost * (1 + tp). A scalper banks the win instead of dreaming bigger. */
   tp: number;
-  /** Exit after this many slots held. A scalp that has not worked in 25 slots is not going to. */
+  /** Exit after this many slots held. A scalp that has not worked in 40 slots is not going to. */
   maxHold: number;
   /** The time limit does not apply while the position is up at least this much. Winners are allowed to run past the limit. */
   holdIfUp: number;
@@ -330,53 +387,122 @@ function runupSinceCreate(t: CoinTape, lastPrice: number): number {
   return lastPrice / createPrice - 1;
 }
 
+// ---------------------------------------------------------------------------
+// Entry predicates: one named idea per check, cheapest first.
+// Each returns true when its slice of the tape reads clean. They are pure:
+// they read the tape, the window summary and the reserves, and change
+// nothing, so `entryOK` can call them in trader order and fail fast.
+// ---------------------------------------------------------------------------
+
+/** Reserves: too little SOL and the curve is dust; too much and it is no longer a fresh launch worth scalping. */
+function reservesInRange(p: Params, rqSol: number): boolean {
+  return rqSol >= p.minRqSol && rqSol <= p.maxRqSol;
+}
+
+/**
+ * Freshness: only the opening tape counts. Before minAge the coin has no
+ * tape at all; after maxAge the opening read is stale and the launch is
+ * somebody else's trade now.
+ */
+function tapeIsFresh(p: Params, t: CoinTape, now: number): boolean {
+  if (t.created === null) return false;
+  if (now - t.created < p.minAge) return false;
+  if (now - t.created > p.maxAge) return false;
+  return true;
+}
+
+/**
+ * Creator: any creator sell poisons the coin, and a big dev buy in the
+ * create slot is a dump setup, not confidence. A clean creator is the
+ * cheapest rug filter there is.
+ */
+function creatorIsClean(p: Params, t: CoinTape): boolean {
+  if (t.devSold) return false;
+  if (t.devBuy > p.maxDevBuySol) return false;
+  return true;
+}
+
+/**
+ * Lifetime sell pressure: more sold than bought by everyone else means
+ * the launch is a dump in waiting, however good the last few slots look.
+ */
+function lifetimeFlowIsHealthy(p: Params, t: CoinTape): boolean {
+  return t.soldByOthers <= p.maxSellRatio * Math.max(t.bought, 0.001);
+}
+
+/** Run-up: never chase a coin that already ran from its create price. */
+function runupIsCapped(p: Params, t: CoinTape, lastPrice: number): boolean {
+  return runupSinceCreate(t, lastPrice) <= p.maxRunup;
+}
+
+/**
+ * One big sell inside the window is a dump warning even when net flow
+ * still looks fine — a single wallet exiting hard is information the
+ * average hides.
+ */
+function noBigDumpInWindow(p: Params, w: TapeWindow, rqSol: number): boolean {
+  return w.bigSell <= p.maxBigSellRq * Math.max(rqSol, 0.01);
+}
+
+/** Breadth: enough buys, from enough distinct wallets. */
+function crowdIsBroadEnough(p: Params, w: TapeWindow): boolean {
+  return w.buys >= p.minBuys && w.perWallet.size >= p.minBuyers;
+}
+
+/** Inflow: the window must be pulling SOL in, not leaking it. */
+function inflowIsStrongEnough(p: Params, w: TapeWindow): boolean {
+  return netFlowOf(w) >= p.minNetSol;
+}
+
+/**
+ * Price shape: up over the window (at least 2% — a flat tape has no
+ * momentum to ride), but not by too much, and sitting near the window
+ * high. A fade off the high is not an entry.
+ */
+function priceShapeIsRight(p: Params, w: TapeWindow): boolean {
+  if (w.openPrice <= 0) return false;
+  const up = windowGain(w);
+  if (up < p.minPriceUp || up > p.maxPriceUp) return false;
+  if (w.lastPrice < w.high * p.nearHigh) return false;
+  return true;
+}
+
+/**
+ * Acceleration: the newer half must inflow faster than the older half.
+ * A pump that is slowing down is a top; a Sharpe bot buys momentum
+ * that is still building, never momentum that is fading.
+ */
+function flowIsAccelerating(p: Params, w: TapeWindow): boolean {
+  if (w.netSecond <= 0) return false;
+  return w.netSecond >= p.accel * w.netFirst;
+}
+
+/** Concentration: no single wallet may dominate the window's buying. */
+function buyingIsSpreadOut(p: Params, w: TapeWindow): boolean {
+  return topWalletShare(w) <= p.maxBuyerShare;
+}
+
 /**
  * Entry signal on a curve's tape at slot `now`, with its real SOL reserves.
- * The checks run cheapest-first and fail fast: reserves and age before the
- * tape scan, the tape scan before the price-shape arithmetic. Every check
- * is one named idea, in the same order the strategy reasons about a launch:
+ * The checks run in the same order the strategy reasons about a launch:
  * is the curve tradeable, is it fresh, is the creator clean, is the crowd
  * real, is the price shape right, is the flow accelerating, is the buying
  * spread out. A Sharpe bot is picky at the door because every bad entry
  * is a drawdown the hourly series has to absorb.
  */
 function entryOK(p: Params, t: CoinTape, now: number, rqSol: number): boolean {
-  // Reserves: too little SOL and the curve is dust; too much and it is no
-  // longer a fresh launch worth scalping.
-  if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return false;
-  // Freshness: only the opening tape counts. Before minAge the coin has no
-  // tape at all; after maxAge the opening read is stale.
-  if (t.created === null || now - t.created < p.minAge) return false;
-  if (now - t.created > p.maxAge) return false;
-  // Creator: any creator sell poisons the coin, and a big dev buy in the
-  // create slot is a dump setup, not confidence.
-  if (t.devSold) return false;
-  if (t.devBuy > p.maxDevBuySol) return false;
-  // Lifetime sell pressure: more sold than bought by everyone else means
-  // the launch is a dump in waiting.
-  if (t.soldByOthers > p.maxSellRatio * Math.max(t.bought, 0.001)) return false;
+  if (!reservesInRange(p, rqSol)) return false;
+  if (!tapeIsFresh(p, t, now)) return false;
+  if (!creatorIsClean(p, t)) return false;
+  if (!lifetimeFlowIsHealthy(p, t)) return false;
   const w = summarizeWindow(t, now, p.window);
-  // Run-up: never chase a coin that already ran from its create price.
-  if (runupSinceCreate(t, w.lastPrice) > p.maxRunup) return false;
-  // One big sell inside the window is a dump warning even if net flow is fine.
-  if (w.bigSell > p.maxBigSellRq * Math.max(rqSol, 0.01)) return false;
-  // Breadth: enough buys, from enough distinct wallets.
-  if (w.buys < p.minBuys || w.perWallet.size < p.minBuyers) return false;
-  // Inflow: the window must be pulling SOL in, not leaking it.
-  if (netFlowOf(w) < p.minNetSol) return false;
-  // Price shape: up over the window (at least 2% — a flat tape has no
-  // momentum to ride), but not by too much, and sitting near the window
-  // high. A fade off the high is not an entry.
-  if (w.openPrice <= 0) return false;
-  const up = windowGain(w);
-  if (up < p.minPriceUp || up > p.maxPriceUp) return false;
-  if (w.lastPrice < w.high * p.nearHigh) return false;
-  // Acceleration: the newer half must inflow faster than the older half.
-  // A pump that is slowing down is a top; a Sharpe bot buys momentum
-  // that is still building, never momentum that is fading.
-  if (w.netSecond <= 0 || w.netSecond < p.accel * w.netFirst) return false;
-  // Concentration: no single wallet may dominate the window's buying.
-  if (topWalletShare(w) > p.maxBuyerShare) return false;
+  if (!runupIsCapped(p, t, w.lastPrice)) return false;
+  if (!noBigDumpInWindow(p, w, rqSol)) return false;
+  if (!crowdIsBroadEnough(p, w)) return false;
+  if (!inflowIsStrongEnough(p, w)) return false;
+  if (!priceShapeIsRight(p, w)) return false;
+  if (!flowIsAccelerating(p, w)) return false;
+  if (!buyingIsSpreadOut(p, w)) return false;
   return true;
 }
 
@@ -419,6 +545,57 @@ type ExitReason =
   | 'crowd-left'
   | 'stale';
 
+// ---------------------------------------------------------------------------
+// Exit predicates: one named idea per exit reason, checked in trader order.
+// Price-based guards first (stop, trail, profit, hold limit), then
+// tape-based ones (creator, crowd, staleness). All pure.
+// ---------------------------------------------------------------------------
+
+/** Stop loss: the close value fell below cost minus the stop. A coin that drops 6% from entry is a rug forming, not a dip to buy. */
+function stopLossHit(p: Params, value: number, cost: number): boolean {
+  return value < cost * (1 - p.stopLoss);
+}
+
+/**
+ * Trailing stop: armed once the position was up 15%, it exits on a 10%
+ * fall from the best close value seen. Unarmed, a flat position is never
+ * trailed out by noise.
+ */
+function trailingStopHit(p: Params, h: OpenPosition, value: number, cost: number): boolean {
+  if (h.peakValue < cost * (1 + p.trailArm)) return false;
+  return value < h.peakValue * (1 - p.trail);
+}
+
+/** Take-profit: a 25% gain is banked. A scalper takes the win instead of waiting for a runner that usually never comes. */
+function takeProfitHit(p: Params, value: number, cost: number): boolean {
+  return value >= cost * (1 + p.tp);
+}
+
+/**
+ * Hold limit: held too long while not up enough. Winners are allowed to
+ * run past the limit; flat positions are not.
+ */
+function holdLimitHit(p: Params, h: OpenPosition, now: number, value: number, cost: number): boolean {
+  if (now - h.opened <= p.maxHold) return false;
+  return value < cost * (1 + p.holdIfUp);
+}
+
+/** Creator sold while held: the one signal that overrides everything else. */
+function creatorSoldWhileHeld(t: CoinTape): boolean {
+  return t.devSold;
+}
+
+/** Crowd leaving: net flow under -0.2 SOL over the last 8 slots. The buyers are gone, so the exit window is closing. */
+function crowdHasLeft(p: Params, t: CoinTape, now: number): boolean {
+  return recentFlow(t, now, p.fadeWindow) < -p.fadeNetSol;
+}
+
+/** Staleness: no trade on the curve for 50 slots. Nobody will buy from us. */
+function tapeHasGoneStale(p: Params, t: CoinTape, now: number): boolean {
+  if (t.trades.length === 0) return false;
+  return now - t.lastTradeSlot >= p.staleSlots;
+}
+
 /**
  * Decide whether a held position exits this batch. The rules are checked in
  * the order a trader would think them: first the price-based guards (stop,
@@ -427,7 +604,7 @@ type ExitReason =
  * returned for logging, the caller only needs to know it is non-null.
  * A position already marked exiting stays exiting.
  *
- * The numbers are deliberately tight: a 6% stop and a 12% take-profit make
+ * The numbers are deliberately tight: a 6% stop and a 25% take-profit make
  * each trade a small, bounded outcome, and bounded outcomes are what keep
  * the hourly return series smooth. A wide stop with a wide target would
  * let one coin dominate the Sharpe either way.
@@ -441,28 +618,13 @@ function pickExit(
   cost: number,
 ): ExitReason | null {
   if (h.exiting) return 'stop-loss';
-  // Stop loss: the close value fell below cost minus the stop. A coin that
-  // drops 6% from entry is a rug forming, not a dip to buy.
-  if (value < cost * (1 - p.stopLoss)) return 'stop-loss';
-  // Trailing stop: armed once the position was up 10%, it exits on a 7%
-  // fall from the best close value seen. Unarmed, a flat position is never
-  // trailed out by noise.
-  if (h.peakValue >= cost * (1 + p.trailArm) && value < h.peakValue * (1 - p.trail)) {
-    return 'trailing-stop';
-  }
-  // Take-profit: a 12% gain is banked. A scalper takes the win instead of
-  // waiting for a runner that usually never comes.
-  if (value >= cost * (1 + p.tp)) return 'take-profit';
-  // Hold limit: held too long while not up enough. Winners are allowed to
-  // run past the limit; flat positions are not.
-  if (now - h.opened > p.maxHold && value < cost * (1 + p.holdIfUp)) return 'hold-limit';
-  // Creator sold while held: the one signal that overrides everything else.
-  if (t.devSold) return 'creator-sold';
-  // Crowd leaving: net flow under -0.2 SOL over the last 8 slots. The
-  // buyers are gone, so the exit window is closing.
-  if (recentFlow(t, now, p.fadeWindow) < -p.fadeNetSol) return 'crowd-left';
-  // Staleness: no trade on the curve for 50 slots. Nobody will buy from us.
-  if (t.trades.length > 0 && now - t.lastTradeSlot >= p.staleSlots) return 'stale';
+  if (stopLossHit(p, value, cost)) return 'stop-loss';
+  if (trailingStopHit(p, h, value, cost)) return 'trailing-stop';
+  if (takeProfitHit(p, value, cost)) return 'take-profit';
+  if (holdLimitHit(p, h, now, value, cost)) return 'hold-limit';
+  if (creatorSoldWhileHeld(t)) return 'creator-sold';
+  if (crowdHasLeft(p, t, now)) return 'crowd-left';
+  if (tapeHasGoneStale(p, t, now)) return 'stale';
   return null;
 }
 
@@ -475,6 +637,35 @@ function sellPending(state: BotState, mint: Pubkey): boolean {
     if (po.order.mint === mint && po.order.side === 'sell') return true;
   }
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// Add-on predicates: the single add-on buy rides confirmation, never a dip.
+// ---------------------------------------------------------------------------
+
+/** The add needs a live, filled position that is not already exiting. */
+function addPositionIsLive(h: OpenPosition): boolean {
+  return h.filled && !h.exiting;
+}
+
+/** The stake must not already be fully spent: some of the 0.60 SOL must remain uninvested. */
+function addStakeRemains(p: Params, h: OpenPosition): boolean {
+  return h.invested < p.stakeSol - p.minBuySol;
+}
+
+/** The price must have stepped 5% above the last buy's decision price. */
+function addPriceStepReached(p: Params, h: OpenPosition, price: number): boolean {
+  return price >= h.lastAddPrice * (1 + p.addStep);
+}
+
+/** Net SOL over the entry window must still be flowing in. */
+function addFlowStillStrong(p: Params, t: CoinTape, now: number): boolean {
+  return recentFlow(t, now, p.window) >= p.addNetSol;
+}
+
+/** The curve must still be fresh enough to buy: real SOL within the entry cap. */
+function addReservesStillFresh(p: Params, rqSol: number): boolean {
+  return rqSol <= p.maxRqSol;
 }
 
 /**
@@ -492,11 +683,11 @@ function addAllowed(
   price: number,
   rqSol: number,
 ): boolean {
-  if (h.exiting || !h.filled) return false;
-  if (h.invested >= p.stakeSol - p.minBuySol) return false;
-  if (price < h.lastAddPrice * (1 + p.addStep)) return false;
-  if (recentFlow(t, now, p.window) < p.addNetSol) return false;
-  if (rqSol > p.maxRqSol) return false;
+  if (!addPositionIsLive(h)) return false;
+  if (!addStakeRemains(p, h)) return false;
+  if (!addPriceStepReached(p, h, price)) return false;
+  if (!addFlowStillStrong(p, t, now)) return false;
+  if (!addReservesStillFresh(p, rqSol)) return false;
   return true;
 }
 
@@ -518,6 +709,38 @@ function sizeOrder(
   if (amount > freeSol - txFeeSol) amount = freeSol - txFeeSol;
   if (amount < p.minBuySol) return 0;
   return amount;
+}
+
+// ---------------------------------------------------------------------------
+// Bookkeeping helpers used by the order builders below.
+// ---------------------------------------------------------------------------
+
+/**
+ * The reserves a position is priced on: the batch mark when the harness
+ * printed one for this mint, else the curve's own stored reserves.
+ */
+function reservesFor(
+  mk: { virtual_quote_reserves: bigint; virtual_token_reserves: bigint } | undefined,
+  curve: { virtual_quote_reserves: bigint; virtual_token_reserves: bigint },
+): { vq: number; vt: number } {
+  const vq = mk ? Number(mk.virtual_quote_reserves) : Number(curve.virtual_quote_reserves);
+  const vt = mk ? Number(mk.virtual_token_reserves) : Number(curve.virtual_token_reserves);
+  return { vq, vt };
+}
+
+/**
+ * What one held position is costing the book right now: the larger of
+ * what the bot sent in buys and what the chain says the position cost.
+ * The exposure cap reads this number, so a position is never counted
+ * cheaper than it really is.
+ */
+function positionCostSol(
+  state: BotState,
+  mint: Pubkey,
+  h: OpenPosition,
+): number {
+  const onChain = Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS;
+  return Math.max(h.invested, onChain);
 }
 
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
@@ -654,10 +877,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       }
       h.filled = true;
       if (curve === undefined || curve.complete) continue;
-      const mk = marks.get(mint);
-      const vq = mk ? Number(mk.virtual_quote_reserves) : Number(curve.virtual_quote_reserves);
-      const vt = mk ? Number(mk.virtual_token_reserves) : Number(curve.virtual_token_reserves);
-      // What selling the whole position would pay, net of curve fee and tx fee.
+      // Price the position on the latest mark, net of curve fee and tx fee.
+      const { vq, vt } = reservesFor(marks.get(mint), curve);
       const value = closeValueAfterFees(pos.token_amount, vq, vt, txFeeSol);
       const cost = Number(pos.cost_lamports) / LAMPORTS;
       if (value > h.peakValue) h.peakValue = value;
@@ -695,7 +916,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     let mainLeft = p.maxMain - held.size;
     let exposure = 0;
     for (const [mint, h] of held) {
-      exposure += Math.max(h.invested, Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS);
+      exposure += positionCostSol(state, mint, h);
     }
     for (const mint of traded) {
       if (orders.length >= cap) break;
